@@ -12,24 +12,32 @@
  *  - 别名文件 ~/.pi/agent/model-switch.json（可选：{ "aliases": { "名字": { provider, model } } }）
  */
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
+	buildModelEntry,
 	DEFAULT_ALIASES,
 	describeAliases,
 	ensureEnabledPattern,
 	formatCandidates,
 	formatModelList,
+	normalizeApi,
 	resolveTarget,
+	validateAddModel,
+	type AddModelInput,
 	type AliasDef,
+	type ModelConfigEntry,
 	type ModelEntry,
+	type ProviderConfig,
 } from "./core.ts";
 
 const AGENT_DIR = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 const SETTINGS_PATH = join(AGENT_DIR, "settings.json");
+const MODELS_PATH = join(AGENT_DIR, "models.json");
+const AUTH_PATH = join(AGENT_DIR, "auth.json");
 const ALIAS_PATH = join(AGENT_DIR, "model-switch.json");
 
 type Settings = Record<string, unknown> & {
@@ -169,7 +177,11 @@ async function handle(
 			const hint = resolution.suggestions.length > 0
 				? `\n可能相关：\n${formatModelList(resolution.suggestions, 12)}`
 				: `\n可用别名：\n${describeAliases(aliases)}`;
-			return { ok: false, text: `❌ ${resolution.message}${hint}`, details: { action: "unknown" } };
+			return {
+				ok: false,
+				text: `❌ ${resolution.message}${hint}${NL}${NL}（要新增模型：用 add_model 工具，给出 provider + model + baseUrl）`,
+				details: { action: "unknown" },
+			};
 		}
 		provider = resolution.provider;
 		id = resolution.id;
@@ -228,6 +240,153 @@ async function handle(
 	};
 }
 
+const NL = String.fromCharCode(10);
+
+function backupOnce(path: string): void {
+	const backup = `${path}.bak`;
+	try {
+		if (existsSync(path) && !existsSync(backup)) copyFileSync(path, backup);
+	} catch {
+		// 备份失败不阻塞主流程
+	}
+}
+
+interface ModelsFile {
+	providers?: Record<string, ProviderConfig>;
+	[key: string]: unknown;
+}
+
+function readModelsFile(): ModelsFile {
+	const raw = readJson(MODELS_PATH);
+	return raw && typeof raw === "object" ? (raw as ModelsFile) : {};
+}
+
+function writeAuthKey(provider: string, key: string): void {
+	const auth = (readJson(AUTH_PATH) as Record<string, unknown> | undefined) ?? {};
+	backupOnce(AUTH_PATH);
+	writeJson(AUTH_PATH, { ...auth, [provider]: { type: "api_key", key } });
+}
+
+function persistProviders(file: ModelsFile): void {
+	backupOnce(MODELS_PATH);
+	writeJson(MODELS_PATH, file);
+}
+
+/** 把 registry 里该 provider 现有模型转成 models.json 的配置形态，供运行时合并注册。 */
+function providerModelsFromRegistry(ctx: ExtensionContext, provider: string): ModelConfigEntry[] {
+	try {
+		return ctx.modelRegistry
+			.getAvailable()
+			.filter((m) => String(m.provider) === provider)
+			.map((m) => {
+				const loose = m as unknown as Partial<ModelConfigEntry> & { id: string };
+				return {
+					id: String(m.id),
+					name: typeof loose.name === "string" ? loose.name : String(m.id),
+					reasoning: loose.reasoning === true,
+					input: Array.isArray(loose.input) ? (loose.input as Array<"text" | "image">) : (["text", "image"] as Array<"text" | "image">),
+					cost: loose.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: Number(loose.contextWindow ?? 128000),
+					maxTokens: Number(loose.maxTokens ?? 8192),
+				} satisfies ModelConfigEntry;
+			});
+	} catch {
+		return [];
+	}
+}
+
+async function addModel(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	input: AddModelInput & { switch?: boolean; persist?: boolean },
+): Promise<Result> {
+	const provider = String(input.provider ?? "").trim();
+	const model = String(input.model ?? "").trim();
+	const modelsFile = readModelsFile();
+	const providers = modelsFile.providers ?? {};
+	const existing = providers[provider];
+	const inCatalog = catalogOf(ctx).some((e) => e.provider.toLowerCase() === provider.toLowerCase());
+
+	const invalid = validateAddModel(input, Boolean(existing) || inCatalog);
+	if (invalid) return { ok: false, text: `❌ ${invalid}` };
+
+	const normalized = normalizeApi(input.api ?? existing?.api);
+	const built = buildModelEntry(input);
+	const entry = built.entry;
+
+	const literalKey = input.apiKey && !input.apiKey.startsWith("$") ? input.apiKey : undefined;
+	const envKey = input.apiKey && input.apiKey.startsWith("$") ? input.apiKey : undefined;
+
+	const providerConfig: ProviderConfig = { ...(existing ?? {}) };
+	providerConfig.name = providerConfig.name ?? provider;
+	if (input.baseUrl && input.baseUrl.trim()) providerConfig.baseUrl = input.baseUrl.trim();
+	providerConfig.api = normalized.api;
+	if (envKey) providerConfig.apiKey = envKey;
+
+	const previous = Array.isArray(providerConfig.models) ? providerConfig.models : [];
+	const models = previous.some((m) => m.id === entry.id)
+		? previous.map((m) => (m.id === entry.id ? entry : m))
+		: [...previous, entry];
+	providerConfig.models = models;
+
+	const persist = input.persist !== false;
+	const notes: string[] = [];
+	if (persist) {
+		persistProviders({ ...modelsFile, providers: { ...providers, [provider]: providerConfig } });
+		notes.push(`已写入 models.json（${provider} 现有 ${models.length} 个模型）`);
+		if (literalKey) {
+			try {
+				writeAuthKey(provider, literalKey);
+				notes.push("凭据写入 auth.json");
+			} catch (error) {
+				notes.push(`凭据写入失败：${(error as Error)?.message ?? String(error)}`);
+			}
+		}
+	} else if (literalKey) {
+		notes.push("未持久化：key 仅用于本次运行时注册");
+	}
+
+	const merged = new Map<string, ModelConfigEntry>();
+	for (const m of providerModelsFromRegistry(ctx, provider)) merged.set(m.id, m);
+	for (const m of models) merged.set(m.id, m);
+	try {
+		pi.registerProvider(provider, {
+			name: providerConfig.name,
+			baseUrl: providerConfig.baseUrl,
+			api: providerConfig.api,
+			...(literalKey
+				? { apiKey: literalKey }
+				: providerConfig.apiKey
+					? { apiKey: providerConfig.apiKey }
+					: {}),
+			models: [...merged.values()],
+		});
+		notes.push("已在本会话注册 provider（无需重启）");
+	} catch (error) {
+		notes.push(`运行时注册失败：${(error as Error)?.message ?? String(error)}（重启后仍可用）`);
+	}
+
+	const warnings = [normalized.warning, ...built.warnings].filter(Boolean) as string[];
+	const lines: string[] = [
+		`✅ 已添加模型 ${provider}/${entry.id}${entry.name === entry.id ? "" : `（${entry.name}）`}`,
+		...notes.map((n) => `- ${n}`),
+	];
+	if (warnings.length > 0) lines.push(`⚠️ ${warnings.join("；")}`);
+
+	let switchNote = "未切换（switch=false）";
+	if (input.switch !== false) {
+		const switched = await handle(pi, ctx, { provider, model, persist });
+		switchNote = switched.ok ? switched.text : `⚠️ 添加成功，但切换失败：${switched.text}`;
+	}
+	lines.push("", switchNote);
+
+	return {
+		ok: true,
+		text: lines.join(NL),
+		details: { action: "added", provider, model: entry.id, persisted: persist, switched: input.switch !== false },
+	};
+}
+
 export default function modelSwitchExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "switch_model",
@@ -246,6 +405,39 @@ export default function modelSwitchExtension(pi: ExtensionAPI) {
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const result = await handle(pi, ctx, params as { target?: string; provider?: string; model?: string; persist?: boolean });
+			return {
+				content: [{ type: "text" as const, text: result.text }],
+				details: result.details ?? {},
+				isError: !result.ok,
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "add_model",
+		label: "Add model",
+		description:
+			"新增或更新一个模型，产出一个可切换的 provider+model（适用于「把 xxx 加进来」「给我接一个 xxx 模型」）。" +
+			"会写入 ~/.pi/agent/models.json（provider 配置与模型列表），字面量 apiKey 写入 auth.json，" +
+			"并在当前会话里立刻注册该 provider，无需重启即可切换。" +
+			"新 provider 必须同时给 baseUrl；已存在（models.json 或模型目录里已有）的 provider 只需 provider + model。" +
+			"api 可选 openai-completions（默认）/ openai-responses / anthropic-messages / google-generative-ai。" +
+			"apiKey 传「$ENV_VAR」形式则作为环境变量引用写进 models.json。默认添加完直接切换过去（switch=false 只添加）。",
+		parameters: Type.Object({
+			provider: Type.String({ description: "provider id，例如 deepseek、my-proxy（不含斜杠）" }),
+			model: Type.String({ description: "模型 id，例如 deepseek-flash" }),
+			name: Type.Optional(Type.String({ description: "展示名，默认用 model id" })),
+			baseUrl: Type.Optional(Type.String({ description: "接口地址，新 provider 必填，例如 https://api.deepseek.com/v1" })),
+			api: Type.Optional(Type.String({ description: "接口类型，默认 openai-completions" })),
+			apiKey: Type.Optional(Type.String({ description: "密钥字面量（写 auth.json），或「$ENV_VAR」引用环境变量" })),
+			contextWindow: Type.Optional(Type.Number({ description: "上下文窗口，默认 128000" })),
+			maxTokens: Type.Optional(Type.Number({ description: "最大输出 token，默认 8192" })),
+			reasoning: Type.Optional(Type.Boolean({ description: "是否推理模型，默认 false" })),
+			switch: Type.Optional(Type.Boolean({ description: "添加后是否立刻切过去，默认 true" })),
+			persist: Type.Optional(Type.Boolean({ description: "是否写入配置文件，默认 true" })),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const result = await addModel(pi, ctx, params as AddModelInput & { switch?: boolean; persist?: boolean });
 			return {
 				content: [{ type: "text" as const, text: result.text }],
 				details: result.details ?? {},

@@ -220,3 +220,79 @@ export function formatModelList(entries: ModelEntry[], limit = 40): string {
 	const more = entries.length > capped.length ? `\n…共 ${entries.length} 个，仅列出前 ${capped.length} 个` : "";
 	return `${lines.join("\n")}${more}`;
 }
+
+/** 添加模型时用的口子：只做校验和补默认值，不碰文件。 */
+export interface AddModelInput {
+	provider?: string;
+	model?: string;
+	name?: string;
+	baseUrl?: string;
+	api?: string;
+	apiKey?: string;
+	contextWindow?: number;
+	maxTokens?: number;
+	reasoning?: boolean;
+}
+
+export interface ModelConfigEntry {
+	id: string;
+	name: string;
+	reasoning: boolean;
+	input: Array<"text" | "image">;
+	cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
+	contextWindow: number;
+	maxTokens: number;
+}
+
+export interface ProviderConfig {
+	name?: string;
+	baseUrl?: string;
+	api?: string;
+	apiKey?: string;
+	headers?: Record<string, string>;
+	models?: ModelConfigEntry[];
+}
+
+const API_KINDS = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"];
+
+export function buildModelEntry(input: AddModelInput): { entry: ModelConfigEntry; warnings: string[] } {
+	const model = String(input.model ?? "").trim();
+	const warnings: string[] = [];
+	const contextWindow = Number(input.contextWindow ?? 128000);
+	const maxTokens = Number(input.maxTokens ?? 8192);
+	if (!(contextWindow > 0)) warnings.push("contextWindow 非法，已按 128000 处理");
+	if (!(maxTokens > 0)) warnings.push("maxTokens 非法，已按 8192 处理");
+	return {
+		entry: {
+			id: model,
+			name: String(input.name ?? "").trim() || model,
+			reasoning: input.reasoning === true,
+			input: ["text", "image"] as Array<"text" | "image">,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: contextWindow > 0 ? Math.floor(contextWindow) : 128000,
+			maxTokens: maxTokens > 0 ? Math.floor(maxTokens) : 8192,
+		},
+		warnings,
+	};
+}
+
+export function normalizeApi(input: string | undefined): { api: string; warning?: string } {
+	const api = String(input ?? "").trim();
+	if (!api) return { api: "openai-completions" };
+	if (API_KINDS.includes(api)) return { api };
+	return { api: "openai-completions", warning: `未知 api「${api}」，已按 openai-completions 处理` };
+}
+
+/** 校验 provider/model 这些必填项，返回错误文案（无错误返回 undefined）。 */
+export function validateAddModel(input: AddModelInput, providerExists: boolean): string | undefined {
+	const provider = String(input.provider ?? "").trim();
+	const model = String(input.model ?? "").trim();
+	if (!provider) return "缺少 provider（例如 deepseek、my-proxy）";
+	if (!model) return "缺少 model（模型 id，例如 deepseek-flash）";
+	if (provider.includes("/")) return `provider 不能带斜杠：${provider}`;
+	if (model.includes("/")) return `model 不能带斜杠：${model}`;
+	if (!providerExists && !String(input.baseUrl ?? "").trim()) {
+		return `provider「${provider}」还不存在，需要同时给出 baseUrl（例如 https://api.deepseek.com/v1）`;
+	}
+	return undefined;
+}
